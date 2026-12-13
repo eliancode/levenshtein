@@ -1,4 +1,4 @@
-# all-pairs-levenshtein
+# levenshtein
 
 Exact all-pairs Levenshtein in CUDA and in x86-64 AVX2 assembly, on the [bddicken/languages](https://github.com/bddicken/languages) word list (72 words, 2,556 pairs).
 
