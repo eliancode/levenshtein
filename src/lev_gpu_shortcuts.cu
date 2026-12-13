@@ -9,9 +9,12 @@
 // one multi-word addition then resolves every wrap carry at once, and a second pass uses them.
 // Words start on a multiple of W, so boundaries only need handling at the wrap.
 //
-// One shortcut, also exact: a word u made of a single repeated letter c has
-//     distance(u, w) = max(|u|,|w|) - min(|u|, count of c in w)
-// Every cell of every other pair is evaluated. Nothing is reused between batches except
+// Two shortcuts, both exact for any input:
+//  - a word u made of a single repeated letter c has
+//        distance(u, w) = max(|u|,|w|) - min(|u|, count of c in w)
+//  - the distance is at most max(|u|,|w|), so corners of the grid that only costlier paths can
+//    reach are skipped (long x long pairs, in blocks of 256 positions; see bands())
+// Nothing is reused between batches except
 // the packing plan, which depends on word lengths and on which words are single-letter.
 #include <immintrin.h>
 #include <algorithm>
@@ -30,6 +33,7 @@
 constexpr int N = 3, W = 8, CB = W * N * 32, STR = N * 32;   // stripe depth, positions and stripes per column
 constexpr int CSTRIDE = 24, PLANES = 5, DW = 4;            // table words per column; dump = DW uint4 per item
 constexpr int MAXCOL = 20, TABLE_WORDS = 11900;
+constexpr int WARPS = LANES / 32; static_assert(LANES % 32 == 0);
 constexpr int MAXW = 128, MAXP = MAXW * (MAXW - 1) / 2, MAXITEM = 512;
 
 // kind 0: DP       a=slot  lane0 m n=|text|
@@ -40,6 +44,7 @@ struct Item { uint16_t text_off, text_len, col, slot; };
 struct Plan {
   int npairs, n0, n1, nL, ncol, nslots, img, uoff;            // uoff: image offset of the unary letters
   int lane_first[LANES + 1];
+  struct { int j1, j2, len; } band[WARPS];            // rows where a warp skips corners; len = 0: never
   uint32_t start[MAXCOL][N];                          // stripe bits where a word begins
   uint32_t valid[MAXCOL][W][N];                       // positions that hold a character
   alignas(16) Item items[MAXITEM];
@@ -54,6 +59,7 @@ struct Plan {
   asm("lop3.b32 %0,%1,%2,%3," #LUT ";" : "=r"(r_) : "r"(a), "r"(b), "r"(c)); r_; })
 #define UNR _Pragma("unroll") for (int i = 0; i < W; i++)
 #define UNN _Pragma("unroll") for (int n = 0; n < N; n++)
+#define UNB _Pragma("unroll") for (int n = LO; n < HI; n++)
 
 // bits of word n covered by stripes [l, l + len)
 __host__ __device__ __forceinline__ uint32_t span(int l, int len, int n) {
@@ -76,11 +82,15 @@ __device__ __forceinline__ void sum16(const uint32_t *x, uint32_t *p) {
   p[3] = E ^ F; p[4] = E & F;
 }
 // x + y over N words; returns the carry into every bit
+template <int LO, int HI>
 __device__ __forceinline__ void carries(uint32_t *c, const uint32_t *x, const uint32_t *y) {
   uint32_t s[N];
-  asm("{add.cc.u32 %0,%3,%6;\n\taddc.cc.u32 %1,%4,%7;\n\taddc.u32 %2,%5,%8;}" : "=&r"(s[0]), "=&r"(s[1]), "=r"(s[2])
+  if constexpr (HI - LO == 2)
+    asm("{add.cc.u32 %0,%2,%4;\n\taddc.u32 %1,%3,%5;}" : "=&r"(s[LO]), "=r"(s[LO + 1])
+        : "r"(x[LO]), "r"(x[LO + 1]), "r"(y[LO]), "r"(y[LO + 1]));
+  else asm("{add.cc.u32 %0,%3,%6;\n\taddc.cc.u32 %1,%4,%7;\n\taddc.u32 %2,%5,%8;}" : "=&r"(s[0]), "=&r"(s[1]), "=r"(s[2])
       : "r"(x[0]), "r"(x[1]), "r"(x[2]), "r"(y[0]), "r"(y[1]), "r"(y[2]));
-  UNN c[n] = L3(0x96, s[n], x[n], y[n]);
+  UNB c[n] = L3(0x96, s[n], x[n], y[n]);
 }
 
 __global__ void __launch_bounds__(LANES)
@@ -139,7 +149,7 @@ lev_kernel(const uint8_t *__restrict__ img_all, const Plan *__restrict__ H, uint
 
   // 2. match table: one thread per table word column, so no atomics
   for (int g = tid; g < ncol * 24; g += LANES) {
-    const int col = g / 24, cw = g % 24, i = cw / N, n = cw % N; const bool L = col < nL;
+    const int col = g / 24, cw = g % 24, i = cw % W, n = cw / W; const bool L = col < nL;
     uint32_t *t = tab + (L ? col : col - nL) * CSTRIDE + cw;
     const uint8_t *p = img + col * CB + n * 32 * W + i;
     uint8_t ch[32];
@@ -158,10 +168,11 @@ lev_kernel(const uint8_t *__restrict__ img_all, const Plan *__restrict__ H, uint
     uint32_t code = 0;                                  // table offset of the character after that
     UNR UNN vp[i][n] = ~0u, vn[i][n] = 0;
     UNN st[n] = en[n] = 0;
-    auto fetch = [&](uint32_t off) {
-      const uint4 *e = (const uint4 *)(tb + off);
-      _Pragma("unroll") for (int k = 0; k < 6; k++) {
-        const uint4 q = e[k]; uint32_t *f = &ne[0][0] + 4 * k; f[0] = q.x; f[1] = q.y; f[2] = q.z; f[3] = q.w;
+    uint32_t have = 0;                                  // table offset that ne was loaded from
+    auto fetch = [&]<int LO, int HI>(uint32_t off) {
+      const uint4 *e = (const uint4 *)(tb + off); have = off;
+      UNB _Pragma("unroll") for (int k = 0; k < W; k += 4) {
+        const uint4 q = e[(n * W + k) / 4]; ne[k][n] = q.x; ne[k + 1][n] = q.y; ne[k + 2][n] = q.z; ne[k + 3][n] = q.w;
       }
     };
     auto load = [&]() {
@@ -172,34 +183,46 @@ lev_kernel(const uint8_t *__restrict__ img_all, const Plan *__restrict__ H, uint
       UNN st[n] = H->start[col][n];
       UNN en[n] = ~(st[n] >> 1 | (n < N - 1 ? st[n + 1] << 31 : 0));   // stripes not right below a word start
       UNR UNN vp[i][n] = ~0u, vn[i][n] = 0;
-      fetch(lut[tx[0]]); code = lut[tx[1]]; tx += 2;
+      fetch.template operator()<0, N>(lut[tx[0]]); code = lut[tx[1]]; tx += 2;
     };
-    auto row = [&]() {
-      uint32_t eq[W][N]; UNR UNN eq[i][n] = ne[i][n];
-      fetch(code); code = lut[*tx++];                   // past the end this reads other image bytes, unused
+    // LO, HI: blocks of 256 positions to compute. A block not started yet keeps its initial state
+    // (cost +1 per position); one already finished stays frozen and feeds +1 per row into the next.
+    // Both are real edit paths, so skipping cells that no best path can visit changes nothing.
+    auto row = [&]<int LO, int HI>() {
+      uint32_t eq[W][N]; UNR UNB eq[i][n] = ne[i][n];
+      fetch.template operator()<LO, HI>(code); code = lut[*tx++];                   // past the end this reads other image bytes, unused
       uint32_t G[N], P[N], x[N], y[N], w[N], h[W][N], c[N], d[W][N], p[W][N], z[N];
-      UNN G[n] = 0;
-      UNR UNN G[n] = L3(0xE0, vp[i][n], eq[i][n], G[n]);                       // vp&(eq|h)
-      UNN { P[n] = en[n]; _Pragma("unroll") for (int i = 0; i < W; i += 2) P[n] = L3(0x80, P[n], vp[i][n], vp[i + 1][n]); }
-      UNN { y[n] = G[n] & en[n]; x[n] = y[n] | P[n]; }
-      carries(w, x, y);                                                       // hn entering word 0
-      UNN c[n] = w[n];
-      UNR UNN h[i][n] = c[n] = L3(0xE0, vp[i][n], eq[i][n], c[n]);
-      UNR UNN {
+      UNB G[n] = 0;
+      UNR UNB G[n] = L3(0xE0, vp[i][n], eq[i][n], G[n]);                       // vp&(eq|h)
+      UNB { P[n] = en[n]; _Pragma("unroll") for (int i = 0; i < W; i += 2) P[n] = L3(0x80, P[n], vp[i][n], vp[i + 1][n]); }
+      UNB { y[n] = G[n] & en[n]; x[n] = y[n] | P[n]; }
+      carries<LO, HI>(w, x, y);                                                       // hn entering word 0
+      UNB c[n] = w[n];
+      UNR UNB h[i][n] = c[n] = L3(0xE0, vp[i][n], eq[i][n], c[n]);
+      UNR UNB {
         d[i][n] = L3(0xFE, eq[i][n], vn[i][n], i ? h[i - 1][n] : w[n]);        // d0 = eq|vn|hn_in
         p[i][n] = L3(0xF1, vn[i][n], vp[i][n], d[i][n]);                       // hp = vn|~(vp|d0)
       }
-      UNN z[n] = (n ? __funnelshift_l(p[W - 1][n - 1], p[W - 1][n], 1) : p[W - 1][0] + p[W - 1][0]) | st[n];
-      UNR UNN {
+      UNB z[n] = (n > LO ? __funnelshift_l(p[W - 1][n - 1], p[W - 1][n], 1) : p[W - 1][n] + p[W - 1][n]) | (LO && n == LO ? 1u : st[n]);
+      UNR UNB {
         const uint32_t q = i ? p[i - 1][n] : z[n];
         vp[i][n] = L3(0xF1, i ? h[i - 1][n] : w[n], d[i][n], q);               // vp = hn|~(d0|hp)
         vn[i][n] = d[i][n] & q;
       }
     };
+#define ROW(LO, HI) row.template operator()<LO, HI>()
     load();
+    if (const auto B = H->band[tid / 32]; B.len) {      // the whole warp starts on long x long items of B.len rows
+      for (int j = 0; j < B.j1; j += 2) { ROW(0, 2); ROW(0, 2); }
+      fetch.template operator()<2, 3>(have);
+      for (int j = B.j1; j < B.j2; j += 2) { ROW(0, 3); ROW(0, 3); }
+      for (int j = B.j2; j < B.len; j += 2) { ROW(1, 3); ROW(1, 3); }
+      rem = 0;
+    }
     while (live) {
-      if (rem & 1) { row(); rem--; }
-      else { row(); row(); rem -= 2; }                  // two rows per trip lets the scheduler overlap them
+      if (!rem) {}
+      else if (rem & 1) { ROW(0, N); rem--; }
+      else { ROW(0, N); ROW(0, N); rem -= 2; }                  // two rows per trip lets the scheduler overlap them
       if (!rem) {
         // per stripe, count vp + !vn over its characters, as 5 bit planes
         uint32_t o[16] = {0};
@@ -238,7 +261,7 @@ lev_kernel(const uint8_t *__restrict__ img_all, const Plan *__restrict__ H, uint
     const int c = img[H->uoff + ch]; int cnt = 0;
     const uint4 *e = (const uint4 *)(tab + (a < nL ? lutL[c] + a * CSTRIDE : lutS[c] + (a - nL) * CSTRIDE)); uint32_t v[24];
     _Pragma("unroll") for (int k = 0; k < 6; k++) { const uint4 q = e[k]; v[4 * k] = q.x; v[4 * k + 1] = q.y; v[4 * k + 2] = q.z; v[4 * k + 3] = q.w; }
-    UNN { const uint32_t k = span(lane0, (m + W - 1) / W, n); UNR cnt += __popc(v[i * N + n] & k); }
+    UNN { const uint32_t k = span(lane0, (m + W - 1) / W, n); UNR cnt += __popc(v[n * W + i] & k); }
     res[o] = len - min(cnt, cap);
   }
   for (int p = n1 + tid; p < np; p += LANES) {
@@ -300,12 +323,33 @@ static void make_plan(const int *len, const bool *un, int n, int *pos) {
 
   static int16_t slot[MAXW][MAXCOL], lane_of[MAXITEM]; static Item its[MAXITEM];
   int load[LANES] = {0}, cnt[LANES + 1] = {0}, k = 0, full = 0;
+  memset(H.band, 0, sizeof H.band);
+  // d <= max(m, n), and a path through cell (j, p) costs at least |p-j| + |(m-p)-(n-j)|. Cells where
+  // that is larger cannot matter: positions > 512 in early rows, positions <= 256 in late rows.
+  auto bands = [&]() {
+    for (int w = 0; w < WARPS; w++) {
+      const int n = its[w * 32].text_len; int j1 = n, j2 = 0; bool ok = n % 2 == 0;
+      for (int i = w * 32; i < w * 32 + 32 && ok; i++) {
+        if (its[i].text_len != n || its[i].col >= nL) { ok = false; break; }
+        const int m = len[ord[its[i].col]], mx = std::max(m, n);
+        auto out = [&](int j, int p) { return abs(p - j) + abs((m - p) - (n - j)) > mx; };
+        int a = 0, b = n; if (m <= 512) a = n; else while (a < n && out(a + 1, 513)) a++;
+        while (b > 0 && out(b, 256)) b--;
+        j1 = std::min(j1, a); j2 = std::max(j2, b);
+      }
+      if (!ok) continue;
+      j1 &= ~1; j2 = std::max(j1, (j2 + 1) & ~1);
+      H.band[w] = {j1, j2, n};
+      for (int l = w * 32; l < w * 32 + 32; l++) load[l] -= (j1 + n - j2) / 3;
+    }
+  };
   auto add = [&](int r, int c) {
     if (k == MAXITEM) die("too many items");
     int L = len[ord[r]], b = 0;
     if (full < LANES) b = full++; else for (int l = 1; l < LANES; l++) if (load[l] < load[b]) b = l;
     load[b] += L; cnt[b]++; lane_of[k] = b; slot[r][c] = k;
     its[k] = {(uint16_t)pos[ord[r]], (uint16_t)L, (uint16_t)c, (uint16_t)k}; k++;
+    if (k == LANES) bands();
   };
   // long x long, long x short columns, then short x short: the word in the later column
   // (shorter words) is the text, which keeps the leftover items small and easy to balance
