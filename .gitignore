@@ -1,3 +1,6 @@
 bench_*
+fuzz_*
 !src/bench_gpu.cpp
+!src/*_cpu.cpp
+cpu_kernels.S
 words.txt
