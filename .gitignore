@@ -1,0 +1,3 @@
+bench_*
+!src/bench_gpu.cpp
+words.txt
